@@ -1,0 +1,763 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <EEPROM.h>
+#include <ESP8266WiFi.h>
+#include <espnow.h>
+extern "C" {
+  #include <user_interface.h>
+}
+
+#define BYPASS_ARM_KILL 0
+
+#define ADS_SDA_PIN 4
+#define ADS_SCL_PIN 5
+#define ARM_PIN     14
+#define KILL_PIN    2
+#define SEPARATE_KILL_SWITCH 0
+#define SERVO_PIN   13
+#define LED_PIN     12
+#define KILL_ACTIVE_LEVEL LOW
+
+#define ADS_ADDR    0x48
+#define NSRC        5
+#define SRC_ROLL      0
+#define SRC_PITCH     1
+#define SRC_YAW       2
+#define SRC_THROTTLE  3
+#define INV_ROLL      false
+#define INV_PITCH     false
+#define INV_YAW       false
+#define INV_THROTTLE  false
+
+#define NOM_CENTER    13200
+#define END_ZONE      0.85f
+#define CENTER_STILL  400
+#define CTR_TOL       1500
+#define CAP_TICKS     60
+#define MIN_TRAVEL    300
+#define RANGE_MS      6000UL
+#define ARM_CENTER_MS 500
+#define DOUBLE_FLIP_MS 1000
+#define KILL_CLEAR_MS  1000
+static const int16_t DEAD0[4] = { 600, 600, 600, 700 };
+
+#define THR_MAX       20000
+#define AXIS_ON_R 1
+#define AXIS_ON_P 1
+#define AXIS_ON_Y 1
+#define AXIS_ON_T 1
+#define THR_UP_RATE   8000.0f
+#define THR_DOWN_RATE 10000.0f
+
+#define WIFI_CH       1
+#define ACK_FRESH_MS  500
+#define ADS_CONFIG    0x01
+#define ADS_CONV      0x00
+#define MAGIC         0xA5
+#define OUT_CENTER    13200
+#define OUT_MAX       26400
+#define FLAG_ARMED    0x01
+#define FLAG_KILL     0x02
+#define FLAG_SERVO    0x04
+#define FLAG_INVALID  0x80
+
+#pragma pack(push, 1)
+struct Pkt {
+  uint32_t seq;
+  int16_t ch[4];
+  uint8_t magic, flags, crc, pad;
+};
+struct Cfg {
+  uint8_t magic;
+  uint8_t src[4];
+  uint8_t inv[4];
+  int16_t up[4], dn[4];
+  uint8_t chk;
+};
+#pragma pack(pop)
+static_assert(sizeof(Pkt) == 16, "Pkt must be 16 bytes");
+#define CFG_MAGIC 0x6C
+
+uint8_t droneMac[6] = {0x9C, 0xCC, 0x01, 0x7E, 0x27, 0x8C};
+
+enum { F_ROLL = 0, F_PITCH, F_YAW, F_THR };
+static const char *FN_NAME[4]  = { "ROLL", "PITCH", "YAW", "THROTTLE" };
+static const char *SRC_NAME[NSRC] = { "ADS-A0", "ADS-A1", "ADS-A2", "ADS-A3", "ESP-A0" };
+
+enum State { ST_DISARMED = 0, ST_ARMING, ST_ARMED, ST_KILLED };
+static const char *STATE_NAME[4] = { "DISARMED", "ARMING", "ARMED", "KILLED" };
+
+Cfg cfg;
+
+volatile uint32_t sendOk = 0, sendFail = 0, lastAckMs = 0;
+bool espNowOk = false;
+bool adsReady = false, inputsValid = false;
+uint32_t adsErrors = 0, lastTickMs = 0, lastPrintMs = 0, sequenceNumber = 0;
+int16_t rawSrc[NSRC] = { NOM_CENTER, NOM_CENTER, NOM_CENTER, NOM_CENTER, NOM_CENTER };
+uint8_t adsErrAddr = 0, adsErrChan = 0, adsErrCode = 0;
+const char *adsErrStage = "none";
+
+State   state = ST_DISARMED;
+int16_t fnRaw[4] = { NOM_CENTER, NOM_CENTER, NOM_CENTER, NOM_CENTER };
+int16_t ctr[4]   = { NOM_CENTER, NOM_CENTER, NOM_CENTER, NOM_CENTER };
+float   nrm[4]   = { 0, 0, 0, 0 };
+float   thr      = 0;
+bool    armLock  = false;
+char    refuseBuf[56] = "";
+long    armSum[4]; int armMin[4], armMax[4]; int armN = 0; uint32_t armStartMs = 0;
+
+struct Sw { bool on; uint8_t cnt; };
+Sw swArm = { false, 0 }, swKill = { false, 0 }, swServo = { false, 0 };
+bool servoPos = false;
+bool flipKill = false; uint32_t lastArmEdgeMs = 0, killOffSince = 0;
+bool     axisOn[4]    = { AXIS_ON_R, AXIS_ON_P, AXIS_ON_Y, AXIS_ON_T };
+float    virt[4]      = { 0, 0, 0, 0 };
+uint32_t virtUntil[4] = { 0, 0, 0, 0 };
+int16_t  spanLo[4] = { 32767, 32767, 32767, 32767 }, spanHi[4] = { 0, 0, 0, 0 };
+
+bool     capActive = false; uint8_t capN = 0; long capSum[4]; int capMin[4], capMax[4];
+bool     rlActive = false;  uint32_t rlEnd = 0; int rlLo[4], rlHi[4];
+bool     wizActive = false; uint8_t wizStep = 0, wizPhase = 0, wizUsed = 0, wizHit = 0; int8_t wizCand = -1;
+uint32_t wizMs = 0; float wizBase[4], wizSum[4]; uint16_t wizN = 0; Cfg wizCfg;
+static const uint8_t WIZ_FN[4] = { F_THR, F_YAW, F_PITCH, F_ROLL };
+static const char *WIZ_MSG[4] = { "LEFT stick: push UP and HOLD", "LEFT stick: push RIGHT and HOLD",
+                                  "RIGHT stick: push UP (forward) and HOLD", "RIGHT stick: push RIGHT and HOLD" };
+char     pend = 0; uint8_t pendNeed = 0, pendN = 0; char pendBuf[2]; uint32_t pendMs = 0;
+
+bool rawArm()   { return digitalRead(ARM_PIN)   == LOW; }
+bool rawKill()  {
+#if SEPARATE_KILL_SWITCH
+  return digitalRead(KILL_PIN) == KILL_ACTIVE_LEVEL;
+#else
+  return false;
+#endif
+}
+bool rawServo() { return digitalRead(SERVO_PIN) == LOW; }
+void debounce(Sw &s, bool raw, uint8_t need) {
+  if (raw == s.on) { s.cnt = 0; return; }
+  if (++s.cnt >= need) { s.on = raw; s.cnt = 0; }
+}
+
+bool isPaired();
+
+uint8_t crcOf(const Pkt &p) {
+  const uint8_t *b = (const uint8_t *)&p;
+  uint8_t c = 0;
+  for (size_t i = 0; i < sizeof(Pkt) - 2; ++i) c ^= b[i];
+  return c;
+}
+
+uint8_t cfgChk(const Cfg &c) {
+  const uint8_t *b = (const uint8_t *)&c;
+  uint8_t x = 0x5A;
+  for (size_t i = 0; i < sizeof(Cfg) - 1; i++) x ^= b[i];
+  return x;
+}
+void cfgDefaults() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CFG_MAGIC;
+  cfg.src[F_ROLL] = SRC_ROLL; cfg.src[F_PITCH] = SRC_PITCH; cfg.src[F_YAW] = SRC_YAW; cfg.src[F_THR] = SRC_THROTTLE;
+  cfg.inv[F_ROLL] = INV_ROLL; cfg.inv[F_PITCH] = INV_PITCH; cfg.inv[F_YAW] = INV_YAW; cfg.inv[F_THR] = INV_THROTTLE;
+  for (int f = 0; f < 4; f++) { cfg.up[f] = NOM_CENTER; cfg.dn[f] = NOM_CENTER; }
+}
+void cfgSave() {
+  cfg.chk = cfgChk(cfg);
+  EEPROM.put(0, cfg);
+  EEPROM.commit();
+}
+bool cfgLoad() {
+  EEPROM.begin(64);
+  EEPROM.get(0, cfg);
+  bool ok = cfg.magic == CFG_MAGIC && cfg.chk == cfgChk(cfg);
+  if (ok) for (int f = 0; f < 4; f++) {
+    if (cfg.src[f] >= NSRC || cfg.up[f] < MIN_TRAVEL || cfg.dn[f] < MIN_TRAVEL) ok = false;
+  }
+  if (!ok) cfgDefaults();
+  return ok;
+}
+void printMap() {
+  Serial.print("Wiring:");
+  for (int f = 0; f < 4; f++) Serial.printf("  %s<-%s%s", FN_NAME[f], SRC_NAME[cfg.src[f]], cfg.inv[f] ? "(inv)" : "");
+  Serial.println();
+  Serial.print("Travel (up/dn counts):");
+  for (int f = 0; f < 4; f++) Serial.printf("  %d/%d", cfg.up[f], cfg.dn[f]);
+  Serial.println();
+}
+
+bool probeAds(uint8_t address) {
+  Wire.beginTransmission(address);
+  return Wire.endTransmission() == 0;
+}
+
+void adsFail(const char *stage, uint8_t addr, uint8_t chan, uint8_t code) {
+  adsErrStage = stage; adsErrAddr = addr; adsErrChan = chan; adsErrCode = code;
+}
+
+bool adsStart(uint8_t address, uint8_t channel) {
+  uint16_t config = 0x8000 | ((uint16_t)(0x04 + channel) << 12) |
+                    0x0200 | 0x0100 | 0x00E0 | 0x0003;
+  Wire.beginTransmission(address);
+  Wire.write(ADS_CONFIG);
+  Wire.write((uint8_t)(config >> 8));
+  Wire.write((uint8_t)(config & 0xFF));
+  uint8_t e = Wire.endTransmission();
+  if (e != 0) { adsFail("cfg-write", address, channel, e); return false; }
+  return true;
+}
+
+bool adsFinish(uint8_t address, uint8_t channel, int16_t *value) {
+  uint32_t t0 = micros();
+  while (true) {
+    Wire.beginTransmission(address);
+    Wire.write(ADS_CONFIG);
+    uint8_t e = Wire.endTransmission();
+    if (e != 0) { adsFail("poll-ptr", address, channel, e); return false; }
+    if (Wire.requestFrom((uint8_t)address, (uint8_t)2) != 2) {
+      adsFail("poll-read", address, channel, 0);
+      return false;
+    }
+    uint16_t c = ((uint16_t)Wire.read() << 8) | Wire.read();
+    if (c & 0x8000) break;
+    if (micros() - t0 > 5000) { adsFail("timeout", address, channel, 0); return false; }
+  }
+  Wire.beginTransmission(address);
+  Wire.write(ADS_CONV);
+  uint8_t e = Wire.endTransmission();
+  if (e != 0) { adsFail("conv-ptr", address, channel, e); return false; }
+  uint8_t n = Wire.requestFrom((uint8_t)address, (uint8_t)2);
+  if (n != 2) { adsFail("conv-read", address, channel, n); return false; }
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  *value = (int16_t)(((uint16_t)hi << 8) | lo);
+  return true;
+}
+
+bool readSticks() {
+  uint8_t used = 0;
+  for (int f = 0; f < 4; f++) used |= (uint8_t)(1 << cfg.src[f]);
+  if (wizActive) used |= 0x0F;
+  if ((used & 0x0F) && !adsReady) {
+    static uint32_t lastProbe = 0;
+    if (millis() - lastProbe > 1000) { lastProbe = millis(); adsReady = probeAds(ADS_ADDR); }
+    adsFail("not-found", 0, 0, 0);
+    return false;
+  }
+  int16_t v[NSRC] = { 0, 0, 0, 0, 0 };
+  bool got[NSRC] = { false, false, false, false, false };
+  for (uint8_t ch = 0; ch < 4; ch++) {
+    if (!(used & (1 << ch))) continue;
+    if (!adsStart(ADS_ADDR, ch)) return false;
+    if (!adsFinish(ADS_ADDR, ch, &v[ch])) return false;
+    got[ch] = true;
+  }
+  if (used & 0x10) { v[4] = (int16_t)(((long)analogRead(A0) * 26400L) / 1023L); got[4] = true; }
+
+  static float filt[NSRC]; static bool fInit[NSRC]; static uint8_t spike[NSRC];
+  for (int s = 0; s < NSRC; s++) {
+    if (!got[s]) continue;
+    if (v[s] < 0) v[s] = 0;
+    if (!fInit[s]) { filt[s] = v[s]; spike[s] = 0; fInit[s] = true; }
+    else {
+      if (abs((int)v[s] - (int)filt[s]) > 5000 && spike[s] < 2) { spike[s]++; continue; }
+      spike[s] = 0;
+      filt[s] += ((float)v[s] - filt[s]) * 0.4f;
+    }
+    rawSrc[s] = (int16_t)(filt[s] + 0.5f);
+  }
+  return true;
+}
+
+void dumpAds() {
+  Serial.print("ADS 0x48:");
+  for (uint8_t ch = 0; ch < 4; ch++) {
+    int16_t v = 0;
+    if (adsStart(ADS_ADDR, ch) && adsFinish(ADS_ADDR, ch, &v)) Serial.printf("  A%u=%d", ch, v);
+    else                                                       Serial.printf("  A%u=ERR", ch);
+  }
+  Serial.printf("   | ESP A0=%ld\n", ((long)analogRead(A0) * 26400L) / 1023L);
+}
+
+float stickNorm(uint8_t f, int16_t raw) {
+  int d = (int)raw - (int)ctr[f];
+  int ad = d < 0 ? -d : d;
+  float sp = (float)(d > 0 ? cfg.up[f] : cfg.dn[f]);
+  float dead = (float)DEAD0[f];
+  if (dead > sp * 0.12f) dead = sp * 0.12f;
+  if (ad <= dead) return 0.0f;
+  float span = sp * END_ZONE - dead;
+  if (span < 20.0f) span = 20.0f;
+  float n = ((float)ad - dead) / span;
+  if (n > 1.0f) n = 1.0f;
+  if (d < 0) n = -n;
+  if (cfg.inv[f]) n = -n;
+  return n;
+}
+
+void startCapture() {
+  capActive = true; capN = 0;
+  for (int f = 0; f < 4; f++) { capSum[f] = 0; capMin[f] = 32767; capMax[f] = 0; }
+}
+
+void finishCapture() {
+  capActive = false;
+  Serial.printf("Centres: ROLL=%d PITCH=%d YAW=%d THR=%d   (now move the sticks)\n", ctr[0], ctr[1], ctr[2], ctr[3]);
+  for (int f = 0; f < 4; f++) {
+    if (capMax[f] - capMin[f] > CENTER_STILL)
+      Serial.printf("  WARNING %s moved/noisy during capture (%d..%d). Release it and press z.\n", FN_NAME[f], capMin[f], capMax[f]);
+    if (ctr[f] < 400 || ctr[f] > 26000)
+      Serial.printf("  WARNING %s centre is at the rail (%d): that input is dead/open. Use p and m to move it to a working input.\n", FN_NAME[f], ctr[f]);
+    else if (ctr[f] < 8000 || ctr[f] > 18000)
+      Serial.printf("  NOTE %s centre %d is far from mid-supply (stick power/wiring weak). Press r to learn its real travel.\n", FN_NAME[f], ctr[f]);
+  }
+}
+
+void startRange() {
+  rlActive = true; rlEnd = millis() + RANGE_MS;
+  for (int f = 0; f < 4; f++) { rlLo[f] = ctr[f]; rlHi[f] = ctr[f]; }
+  Serial.println("RANGE LEARN (6 s): move EVERY stick slowly to all four end stops, then release...");
+}
+
+void finishRange() {
+  rlActive = false;
+  for (int f = 0; f < 4; f++) {
+    int hi = rlHi[f] - ctr[f], lo = ctr[f] - rlLo[f];
+    if (hi >= MIN_TRAVEL && lo >= MIN_TRAVEL) { cfg.up[f] = hi; cfg.dn[f] = lo; Serial.printf("  %-8s up=%d dn=%d  OK\n", FN_NAME[f], hi, lo); }
+    else Serial.printf("  %-8s travel up=%d dn=%d too small -> axis DEAD? kept old values (check wiring / use m to remap)\n", FN_NAME[f], hi, lo);
+  }
+  cfgSave();
+  Serial.println("Travel saved.");
+}
+
+void startWizard() {
+  wizCfg = cfg; wizActive = true; wizStep = 0; wizPhase = 0; wizUsed = 0; wizN = 0; wizMs = millis();
+  for (int s = 0; s < 4; s++) wizSum[s] = 0;
+  rlActive = false;
+  Serial.println("LAYOUT WIZARD: release both sticks. I will ask for 4 pushes (left up, left right, right up, right right).");
+}
+
+void wizNext() {
+  wizStep++;
+  if (wizStep >= 4) {
+    cfg.src[F_THR] = wizCfg.src[F_THR]; cfg.src[F_YAW] = wizCfg.src[F_YAW];
+    cfg.src[F_PITCH] = wizCfg.src[F_PITCH]; cfg.src[F_ROLL] = wizCfg.src[F_ROLL];
+    cfg.inv[F_THR] = wizCfg.inv[F_THR]; cfg.inv[F_YAW] = wizCfg.inv[F_YAW];
+    cfg.inv[F_PITCH] = wizCfg.inv[F_PITCH]; cfg.inv[F_ROLL] = wizCfg.inv[F_ROLL];
+    cfgSave(); wizActive = false;
+    Serial.println("WIZARD DONE, saved. Hold sticks centred, then press r and sweep both sticks to every end stop.");
+    printMap(); startCapture();
+    return;
+  }
+  wizPhase = 0; wizN = 0; wizMs = millis();
+  for (int s = 0; s < 4; s++) wizSum[s] = 0;
+}
+
+void wizTick(uint32_t now) {
+  uint32_t t = now - wizMs;
+  if (wizPhase == 0) {
+    if (t >= 600) { for (int s = 0; s < 4; s++) wizSum[s] += rawSrc[s]; wizN++; }
+    if (t >= 1200 && wizN > 0) {
+      for (int s = 0; s < 4; s++) wizBase[s] = wizSum[s] / wizN;
+      wizPhase = 1; wizMs = now; wizHit = 0; wizCand = -1;
+      Serial.println(WIZ_MSG[wizStep]);
+    }
+    return;
+  }
+  if (t > 20000) { wizActive = false; Serial.println("Wizard timed out, nothing changed."); return; }
+  if (wizPhase == 1) {
+    int best = -1; float bd = 0;
+    for (int s = 0; s < 4; s++) {
+      if (wizUsed & (1 << s)) continue;
+      float d = fabsf((float)rawSrc[s] - wizBase[s]);
+      if (d > bd) { bd = d; best = s; }
+    }
+    if (bd > 3000.0f) { if (best == wizCand) wizHit++; else { wizCand = (int8_t)best; wizHit = 1; } }
+    else { wizHit = 0; wizCand = -1; }
+    if (wizHit >= 15) {
+      uint8_t f = WIZ_FN[wizStep];
+      wizCfg.src[f] = (uint8_t)best;
+      wizCfg.inv[f] = ((float)rawSrc[best] < wizBase[best]) ? 1 : 0;
+      wizUsed |= (uint8_t)(1 << best);
+      Serial.printf("  OK: %s <- %s%s. Release the stick.\n", FN_NAME[f], SRC_NAME[best], wizCfg.inv[f] ? " (inverted)" : "");
+      wizPhase = 2; wizHit = 0;
+    }
+    return;
+  }
+  bool rel = true;
+  for (int s = 0; s < 4; s++) if (fabsf((float)rawSrc[s] - wizBase[s]) > 2000.0f) rel = false;
+  if (rel) { if (++wizHit >= 20) wizNext(); } else wizHit = 0;
+}
+
+void setState(State s) {
+  if (s == state) return;
+  state = s;
+  Serial.printf(">>> %s\n", STATE_NAME[s]);
+}
+
+void refuse(const char *msg) {
+  armLock = true;
+  snprintf(refuseBuf, sizeof(refuseBuf), "%s", msg);
+  Serial.printf("ARM REFUSED: %s -> turn ARM switch OFF, fix, then ON\n", refuseBuf);
+}
+
+void startArming(uint32_t now) {
+  for (int f = 0; f < 4; f++) { armSum[f] = 0; armMin[f] = 32767; armMax[f] = 0; }
+  armN = 0; armStartMs = now;
+  setState(ST_ARMING);
+}
+
+void finishArming() {
+  char b[56];
+  if (armN < 30) { refuse("sticks unreadable"); setState(ST_DISARMED); return; }
+  int avg[4];
+  for (int f = 0; f < 4; f++) {
+    avg[f] = (int)(armSum[f] / armN);
+    if (armMax[f] - armMin[f] > CENTER_STILL) {
+      snprintf(b, sizeof(b), "%s moving: release all sticks", FN_NAME[f]);
+      refuse(b); setState(ST_DISARMED); return;
+    }
+    if (abs(avg[f] - ctr[f]) > CTR_TOL) {
+      snprintf(b, sizeof(b), "%s centre=%d, boot centre was %d (wiring?)", FN_NAME[f], avg[f], ctr[f]);
+      refuse(b); setState(ST_DISARMED); return;
+    }
+  }
+  for (int f = 0; f < 4; f++) ctr[f] = (int16_t)avg[f];
+  thr = 0;
+  refuseBuf[0] = 0;
+  setState(ST_ARMED);
+}
+
+void updateThrottle(float dt) {
+  if (inputsValid && !capActive && !wizActive) {
+    float n = nrm[F_THR];
+    thr += n * (n > 0 ? THR_UP_RATE : THR_DOWN_RATE) * dt;
+    if (thr < 0) thr = 0;
+    if (thr > THR_MAX) thr = THR_MAX;
+  }
+}
+
+void updateState(uint32_t now, float dt) {
+#if BYPASS_ARM_KILL
+  (void)now;
+  if (state != ST_ARMED) { thr = 0; setState(ST_ARMED); }
+  updateThrottle(dt);
+  return;
+#endif
+
+  bool killReq = swKill.on || flipKill;
+  flipKill = false;
+  if (killReq && state != ST_KILLED) {
+    thr = 0; killOffSince = 0;
+    Serial.println(swKill.on ? "KILL switch" : "ARM switch flipped twice = KILL");
+    setState(ST_KILLED);
+  }
+
+  switch (state) {
+    case ST_KILLED:
+      thr = 0;
+      if (swKill.on || swArm.on) killOffSince = 0;
+      else if (killOffSince == 0) killOffSince = now ? now : 1;
+      else if (now - killOffSince >= KILL_CLEAR_MS) {
+        armLock = false; refuseBuf[0] = 0; killOffSince = 0;
+        Serial.println("Kill cleared. Flip ARM ON to arm.");
+        setState(ST_DISARMED);
+      }
+      break;
+
+    case ST_DISARMED:
+      thr = 0;
+      if (!swArm.on) { armLock = false; }
+      else if (!armLock) {
+        if (!inputsValid)    refuse("sticks unreadable");
+        else if (!isPaired()) refuse("no link to drone");
+        else                 startArming(now);
+      }
+      break;
+
+    case ST_ARMING:
+      thr = 0;
+      if (!swArm.on) { setState(ST_DISARMED); break; }
+      if (!inputsValid) { refuse("sticks unreadable"); setState(ST_DISARMED); break; }
+      for (int f = 0; f < 4; f++) {
+        armSum[f] += fnRaw[f];
+        if (fnRaw[f] < armMin[f]) armMin[f] = fnRaw[f];
+        if (fnRaw[f] > armMax[f]) armMax[f] = fnRaw[f];
+      }
+      armN++;
+      if (now - armStartMs >= ARM_CENTER_MS) finishArming();
+      break;
+
+    case ST_ARMED:
+      if (!swArm.on) { thr = 0; setState(ST_DISARMED); break; }
+      updateThrottle(dt);
+      break;
+  }
+}
+
+void onSent(uint8_t *mac, uint8_t status) {
+  if (status == 0) { sendOk++; lastAckMs = millis(); }
+  else             { sendFail++; }
+}
+
+bool initEspNow() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  wifi_set_channel(WIFI_CH);
+  if (esp_now_init() != 0) return false;
+  esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
+  esp_now_register_send_cb(onSent);
+  esp_now_add_peer(droneMac, ESP_NOW_ROLE_SLAVE, WIFI_CH, NULL, 0);
+  return true;
+}
+
+bool isPaired() {
+  return lastAckMs != 0 && (millis() - lastAckMs) < ACK_FRESH_MS;
+}
+
+void updateLed(uint32_t now) {
+  bool on;
+  switch (state) {
+    case ST_ARMED:  on = true; break;
+    case ST_ARMING: on = (now / 100) & 1; break;
+    case ST_KILLED: on = (now / 40) & 1; break;
+    default:
+      if (armLock && swArm.on) on = (now / 250) & 1;
+      else                     on = (now % 1000) < 80;
+  }
+  digitalWrite(LED_PIN, on ? LOW : HIGH);
+}
+
+void pulseAxis(uint8_t f, float v) {
+  virt[f] = v; virtUntil[f] = millis() + 1000;
+  Serial.printf("virtual %s %+d%% for 1 s\n", FN_NAME[f], (int)(v * 100));
+}
+
+void printHealth() {
+  Serial.println("--- stick health (since last 'h') ---");
+  for (int f = 0; f < 4; f++) {
+    if (spanHi[f] < spanLo[f]) { Serial.printf("%-8s no data\n", FN_NAME[f]); continue; }
+    int spread = spanHi[f] - spanLo[f];
+    int mid = (spanHi[f] + spanLo[f]) / 2;
+    const char *v = "OK";
+    if (mid < 400 || mid > 26000)         v = "STUCK AT RAIL: input dead/open -> use p, then m to remap";
+    else if (spread > 700)                v = "NOISY / MOVING";
+    else if (abs(mid - ctr[f]) > CTR_TOL) v = "OFF-CENTRE (press z with sticks released)";
+    Serial.printf("%-8s min=%5d max=%5d spread=%4d  %s  [src %s, axis %s]\n", FN_NAME[f], spanLo[f], spanHi[f], spread, v,
+                  SRC_NAME[cfg.src[f]], axisOn[f] ? "ON" : "OFF");
+    spanLo[f] = 32767; spanHi[f] = 0;
+  }
+}
+
+void execPending() {
+  if (pend == 'm') {
+    int f = pendBuf[0] - '1', s = pendBuf[1] - '0';
+    if (f < 0 || f > 3 || s < 0 || s >= NSRC) { Serial.println("Usage: m<axis 1-4><src 0-4>   e.g. m40"); return; }
+    cfg.src[f] = (uint8_t)s; cfgSave();
+    Serial.printf("%s now reads %s (saved). Hold sticks centred...\n", FN_NAME[f], SRC_NAME[s]);
+    printMap(); startCapture();
+  } else if (pend == 'n') {
+    int f = pendBuf[0] - '1';
+    if (f < 0 || f > 3) { Serial.println("Usage: n<axis 1-4>"); return; }
+    cfg.inv[f] ^= 1; cfgSave();
+    Serial.printf("%s inverted: %s (saved)\n", FN_NAME[f], cfg.inv[f] ? "YES" : "no");
+  }
+}
+
+void handleKey(char ch) {
+  if (pend) {
+    if (ch == '\r' || ch == '\n') return;
+    if (ch >= '0' && ch <= '9') {
+      pendBuf[pendN++] = ch;
+      if (pendN >= pendNeed) { execPending(); pend = 0; }
+      return;
+    }
+    pend = 0; Serial.println("command cancelled");
+  }
+  switch (ch) {
+    case 'm': case 'M': pend = 'm'; pendNeed = 2; pendN = 0; pendMs = millis(); Serial.println("remap: send <axis 1-4><source 0-4>, e.g. 40"); break;
+    case 'n': case 'N': pend = 'n'; pendNeed = 1; pendN = 0; pendMs = millis(); Serial.println("invert: send <axis 1-4>"); break;
+    case 'r': case 'R': startRange(); break;
+    case 'l': case 'L': startWizard(); break;
+    case 'x': case 'X': cfgDefaults(); cfgSave(); Serial.println("Saved wiring/range reset to defaults."); printMap(); startCapture(); break;
+    case 'p': case 'P': dumpAds(); break;
+    case '1': case '2': case '3': case '4': {
+      int f = ch - '1'; axisOn[f] = !axisOn[f];
+      Serial.printf("axis %s now %s\n", FN_NAME[f], axisOn[f] ? "ON (physical stick)" : "OFF (forced centre)");
+    } break;
+    case 'w': thr = constrain(thr + 0.05f * THR_MAX, 0.0f, (float)THR_MAX); Serial.printf("throttle %d%%\n", (int)(thr * 100.0f / OUT_MAX)); break;
+    case 's': thr = constrain(thr - 0.05f * THR_MAX, 0.0f, (float)THR_MAX); Serial.printf("throttle %d%%\n", (int)(thr * 100.0f / OUT_MAX)); break;
+    case '0': thr = 0; for (int f = 0; f < 4; f++) virtUntil[f] = 0; Serial.println("throttle 0, centred"); break;
+    case 'c': case ' ': for (int f = 0; f < 4; f++) virtUntil[f] = 0; Serial.println("centred"); break;
+    case 'a': pulseAxis(F_ROLL, -0.5f); break;
+    case 'd': pulseAxis(F_ROLL, +0.5f); break;
+    case 'i': pulseAxis(F_PITCH, +0.5f); break;
+    case 'k': pulseAxis(F_PITCH, -0.5f); break;
+    case 'q': pulseAxis(F_YAW, -0.5f); break;
+    case 'e': pulseAxis(F_YAW, +0.5f); break;
+    case 'h': case 'H': printHealth(); break;
+    case 'z': case 'Z': startCapture(); Serial.println("Re-centring: hold all sticks still in the middle for 1 s..."); break;
+    case '\r': case '\n': break;
+    default:
+      Serial.println("keys: l LAYOUT WIZARD | p raw inputs | h health | z centre | r learn travel | m<axis><src> remap | n<axis> invert | x reset | 1-4 axis on/off | w/s thr | 0 zero | a/d roll | i/k pitch | q/e yaw | c centre");
+      printMap();
+  }
+}
+
+const char *dbgDir(int f, const char *neg, const char *pos) {
+  int d = (int)fnRaw[f] - (int)ctr[f];
+  int th = cfg.up[f] / 4; if (th > 800) th = 800; if (th < 100) th = 100;
+  return d > th ? pos : (d < -th ? neg : "-");
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(ARM_PIN, INPUT_PULLUP);
+#if SEPARATE_KILL_SWITCH
+  pinMode(KILL_PIN, INPUT_PULLUP);
+#endif
+  pinMode(SERVO_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH);
+  delay(1200);
+  Serial.println("\nESP8266 ESP-NOW TX v7 (layout wizard + remap + auto-centre + range learn)  send ? for keys, l = layout wizard");
+#if BYPASS_ARM_KILL
+  Serial.println("*** BYPASS_ARM_KILL ON: always ARMED, KILL disabled ***");
+#endif
+  Serial.println(cfgLoad() ? "Config loaded from flash." : "No saved config: defaults.");
+  printMap();
+
+  swArm.on = rawArm(); swKill.on = rawKill(); swServo.on = rawServo();
+  if (swArm.on) {
+    armLock = true;
+    snprintf(refuseBuf, sizeof(refuseBuf), "ARM switch was ON at power-up");
+    Serial.println("ARM switch is ON at power-up: turn it OFF, then ON to arm.");
+  }
+
+  Wire.begin(ADS_SDA_PIN, ADS_SCL_PIN);
+  Wire.setClock(400000);
+  adsReady = probeAds(ADS_ADDR);
+  Serial.printf("ADS 0x48=%s\n", adsReady ? "FOUND" : "MISSING");
+
+  espNowOk = initEspNow();
+  Serial.printf("ESP-NOW %s  MAC %s  CH %d  -> drone 9C:CC:01:7E:27:8C\n",
+                espNowOk ? "READY" : "INIT FAILED",
+                WiFi.macAddress().c_str(), wifi_get_channel());
+  startCapture();
+  Serial.println("Hold all sticks centred for 1 s...");
+  lastTickMs = millis();
+}
+
+void loop() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    handleKey(ch);
+  }
+  uint32_t now = millis();
+  if (pend && now - pendMs > 5000) { pend = 0; Serial.println("command timed out"); }
+
+  if (now - lastTickMs >= 10) {
+    float dt = (now - lastTickMs) / 1000.0f;
+    if (dt > 0.05f) dt = 0.05f;
+    lastTickMs = now;
+
+    debounce(swArm,   rawArm(),   3);
+    debounce(swKill,  rawKill(),  2);
+    bool servoWas = swServo.on;
+    debounce(swServo, rawServo(), 3);
+    if (swServo.on && !servoWas) servoPos = !servoPos;
+
+    static bool armPrev = swArm.on;
+    if (swArm.on != armPrev) {
+      armPrev = swArm.on;
+      if (lastArmEdgeMs && now - lastArmEdgeMs <= DOUBLE_FLIP_MS) flipKill = true;
+      lastArmEdgeMs = now;
+    }
+
+    inputsValid = readSticks();
+    if (inputsValid) {
+      for (int f = 0; f < 4; f++) fnRaw[f] = rawSrc[cfg.src[f]];
+
+      if (capActive) {
+        for (int f = 0; f < 4; f++) {
+          capSum[f] += fnRaw[f];
+          if (fnRaw[f] < capMin[f]) capMin[f] = fnRaw[f];
+          if (fnRaw[f] > capMax[f]) capMax[f] = fnRaw[f];
+        }
+        if (++capN >= CAP_TICKS) {
+          for (int f = 0; f < 4; f++) ctr[f] = (int16_t)(capSum[f] / capN);
+          finishCapture();
+        }
+      }
+      if (rlActive) {
+        for (int f = 0; f < 4; f++) {
+          if (fnRaw[f] < rlLo[f]) rlLo[f] = fnRaw[f];
+          if (fnRaw[f] > rlHi[f]) rlHi[f] = fnRaw[f];
+        }
+        if (now >= rlEnd) finishRange();
+      }
+      if (wizActive) wizTick(now);
+      for (int f = 0; f < 4; f++) nrm[f] = stickNorm(f, fnRaw[f]);
+    } else {
+      ++adsErrors;
+      for (int f = 0; f < 4; f++) nrm[f] = 0;
+    }
+
+    if (inputsValid) for (int f = 0; f < 4; f++) {
+      if (fnRaw[f] < spanLo[f]) spanLo[f] = fnRaw[f];
+      if (fnRaw[f] > spanHi[f]) spanHi[f] = fnRaw[f];
+    }
+    if (!inputsValid && !axisOn[0] && !axisOn[1] && !axisOn[2] && !axisOn[3]) {
+      for (int f = 0; f < 4; f++) { fnRaw[f] = ctr[f]; nrm[f] = 0; }
+      inputsValid = true; capActive = false;
+    }
+    if (inputsValid) for (int f = 0; f < 4; f++) {
+      if (!axisOn[f]) nrm[f] = 0;
+      if (millis() < virtUntil[f]) nrm[f] = virt[f];
+    }
+    if (capActive || wizActive) for (int f = 0; f < 4; f++) nrm[f] = 0;
+
+    updateState(now, dt);
+
+    int16_t outCh[4];
+    bool live = (state == ST_ARMED) && inputsValid;
+    for (int f = 0; f < 3; f++) {
+      long v = live ? OUT_CENTER + (long)(nrm[f] * OUT_CENTER) : OUT_CENTER;
+      outCh[f] = (int16_t)constrain(v, 0, OUT_MAX);
+    }
+    outCh[F_THR] = live ? (int16_t)constrain((long)(thr + 0.5f), 0, OUT_MAX) : 0;
+
+    uint8_t flags = 0;
+    if (state == ST_ARMED)  flags |= FLAG_ARMED;
+    if (state == ST_KILLED) flags |= FLAG_KILL;
+    if (servoPos)           flags |= FLAG_SERVO;
+    if (!inputsValid)       flags |= FLAG_INVALID;
+
+    if (espNowOk) {
+      Pkt p = {};
+      p.seq = sequenceNumber++;
+      memcpy(p.ch, outCh, sizeof(outCh));
+      p.magic = MAGIC;
+      p.flags = flags;
+      p.crc = crcOf(p);
+      esp_now_send(droneMac, (uint8_t *)&p, sizeof(p));
+    }
+    updateLed(now);
+  }
+
+  if (now - lastPrintMs >= 200) {
+    lastPrintMs = now;
+    if (!inputsValid) {
+      Serial.printf("ADS error: stage=%s addr=0x%02X ch=%u code=%u\n", adsErrStage, adsErrAddr, adsErrChan, adsErrCode);
+    } else if (wizActive) {
+    } else if (capActive) {
+      Serial.println("Hold sticks centred...");
+    } else {
+      Serial.printf("ROLL=%5d %-5s PITCH=%5d %-5s | YAW=%5d %-5s THR-STICK=%5d %-5s | thr=%3d%% link=%d\n",
+        fnRaw[0], dbgDir(0, "LEFT", "RIGHT"), fnRaw[1], dbgDir(1, "BACK", "FWD"),
+        fnRaw[2], dbgDir(2, "LEFT", "RIGHT"), fnRaw[3], dbgDir(3, "DOWN", "UP"),
+        (int)(thr * 100.0f / OUT_MAX), isPaired());
+    }
+  }
+  yield();
+}

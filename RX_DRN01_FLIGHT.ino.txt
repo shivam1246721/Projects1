@@ -1,0 +1,1097 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include <Preferences.h>
+
+#define WIFI_CH       1
+#define CTRL_MAGIC    0xA5
+#define FLAG_INVALID  0x80
+#define FLAG_ARMED    0x01
+#define FLAG_KILL     0x02
+#define FLAG_SERVO    0x04
+#define LINK_FRESH_MS 100
+
+#define IMU_SDA 8
+#define IMU_SCL 9
+#define MPU_ADDR 0x68
+
+#define ORIENT_RESET 0
+
+#pragma pack(push, 1)
+struct Pkt { uint32_t seq; int16_t ch[4]; uint8_t magic, flags, crc, pad; };
+#pragma pack(pop)
+
+#define LAUNCH_EQUAL_THR  0.17f
+#define LAUNCH_BLEND      0.05f
+#define MOTOR_PINS {5, 0, 1, 3}
+#define ESC_FREQ_HZ   250
+#define ESC_RES_BITS  12
+#define ESC_MIN_US    1000
+#define MOTOR_MAX_US  1900
+#define MOTOR_MAX_FRAC ((MOTOR_MAX_US - ESC_MIN_US) / 1000.0f)
+
+#define SERVO_PIN     4
+#define SERVO_US_0    500
+#define SERVO_US_180  2400
+
+#define MOTOR_YAW_SIGN (+1.0f)
+
+#define SIGN_ANGLE_ROLL   (+1.0f)
+#define SIGN_ANGLE_PITCH  (+1.0f)
+#define SIGN_GYRO_ROLL    (+1.0f)
+#define SIGN_GYRO_PITCH   (+1.0f)
+#define SIGN_GYRO_YAW     (+1.0f)
+#define SIGN_STICK_ROLL   (+1.0f)
+#define SIGN_STICK_PITCH  (+1.0f)
+#define SIGN_STICK_YAW    (+1.0f)
+
+#define MAX_ANGLE_DEG     20.0f
+#define MAX_YAW_RATE_DPS  100.0f
+#define MAX_RATE_DPS      70.0f
+#define ANGLE_P           2.0f
+#define ANGLE_KNEE_DEG    4.0f
+#define FF_GAIN           0.6f
+#define RATE_KP           0.0015f
+#define RATE_KI           0.0015f
+#define RATE_KD           0.00001f
+#define YAW_KP            0.0030f
+#define YAW_KI            0.0020f
+#define I_LIMIT           0.05f
+#define MIX_LIMIT         0.15f
+#define YAW_LIMIT         0.10f
+#define MIX_SLEW_PER_S    5.0f
+
+#define STICK_DEADBAND_US 15
+#define STICK_EXPO        0.45f
+#define YAW_EXPO          0.35f
+#define SP_LP             0.12f
+
+#define THROTTLE_MODE     0
+#define HOVER_THR         0.35f
+#define THR_DEADBAND_US   40
+#define THR_EXPO          0.35f
+#define THR_CLIMB_PER_S   0.45f
+#define THR_DESCEND_PER_S 0.80f
+#define THR_UP_SLEW       1.0f
+#define THR_DOWN_SLEW     2.5f
+
+#define MOTOR_IDLE        0.15f
+#define IDLE_M1  MOTOR_IDLE
+#define IDLE_M2  MOTOR_IDLE
+#define IDLE_M3  MOTOR_IDLE
+#define IDLE_M4  MOTOR_IDLE
+#define MOTOR_LP          0.35f
+#define STAB_ON_THR       0.15f
+#define STAB_OFF_THR      0.10f
+#define LOW_THR_NO_STAB   0.05f
+#define ZERO_THR_OFF      0.02f
+
+#define NO_ARM_CHECKS 0
+#define ARM_THROTTLE_US   1265
+#define ARM_CENTER_TOL_US 50
+#define ARM_HOLD_MS       1000
+#define ARM_MAX_TILT_DEG  15.0f
+#define MAX_POWERUP_TILT_DEG 10.0f
+#define LINK_LOSS_MS      300
+#define DESCENT_MS        6000
+#define DISARM_TILT_DEG   0.0f
+
+static const uint8_t _fcPins[4] = MOTOR_PINS;
+static float         _fcIdle[4] = {IDLE_M1, IDLE_M2, IDLE_M3, IDLE_M4};
+static float         _fcGain[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+#define CAL_LOW_REF  1150
+#define CAL_HIGH_REF 1600
+#define CAL_LOW_DEF  {0, 40, 0, 40}
+#define CAL_HIGH_DEF {-10, -130, -90, -50}
+#define CAL_OFF_MIN  (-300)
+#define CAL_OFF_MAX  300
+#define APPLY_CAL_AT_BOOT 1
+#define OFF_MIN_US (-250)
+#define OFF_MAX_US 300
+static int           _fcCL[4] = CAL_LOW_DEF;
+static int           _fcCH[4] = CAL_HIGH_DEF;
+static int           _fcOff[4]  = {0, 0, 0, 0};
+static inline float _fcOffF(uint8_t i) { return _fcOff[i] / 1000.0f; }
+static bool          bootSeqOn = false;
+static bool  _fcArmed = false;
+static float _fcI[3], _fcPrevG[3], _fcDf[3];
+static float _fcThrHold = 0, _fcThrCmd = 0;
+static float _fcM[4] = {0, 0, 0, 0};
+static float _fcTR = 0, _fcTP = 0, _fcTY = 0;
+static float _fcOutPrev[3] = {0, 0, 0};
+static bool  _fcStab = false;
+#define RUN_EXTRA  0.03f
+#define KICK_MS    250UL
+#define KICK_ADD   0.06f
+static bool  _fcWasOn[4] = {false, false, false, false};
+static uint32_t _fcKick[4] = {0, 0, 0, 0};
+static bool  mpuTest = false;
+static uint16_t _fcLastUs[4] = {1000, 1000, 1000, 1000};
+static uint32_t _fcLowSince = 0, _fcLostSince = 0;
+static const char *_fcWhy = "start";
+
+static inline float _fcClamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float _fcExpo(float x, float e) { return (1.0f - e) * x + e * x * x * x; }
+
+static inline void _fcWriteUs(uint8_t i, float us) {
+  us = _fcClamp(us, (float)ESC_MIN_US, (float)MOTOR_MAX_US);
+  _fcLastUs[i] = (uint16_t)us;
+  uint32_t period = 1000000UL / ESC_FREQ_HZ;
+  uint32_t duty = (uint32_t)(us / period * ((1UL << ESC_RES_BITS) - 1));
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(_fcPins[i], duty);
+#else
+  ledcWrite(i, duty);
+#endif
+}
+static inline void _fcWrite(uint8_t i, float v) {
+  v = _fcClamp(v, 0.0f, MOTOR_MAX_FRAC);
+  _fcWriteUs(i, ESC_MIN_US + v * 1000.0f);
+}
+static inline void _fcWriteMapped(uint8_t i, float v) {
+  float ref = ESC_MIN_US + _fcClamp(v, 0.0f, MOTOR_MAX_FRAC) * 1000.0f;
+  float off;
+  if (ref <= CAL_LOW_REF)        off = (float)_fcCL[i];
+  else if (ref >= CAL_HIGH_REF)  off = (float)_fcCH[i];
+  else off = _fcCL[i] + (float)(_fcCH[i] - _fcCL[i]) * (ref - CAL_LOW_REF) / (float)(CAL_HIGH_REF - CAL_LOW_REF);
+  _fcWriteUs(i, ref + off + _fcOff[i]);
+}
+static inline void _fcAllOff() { for (uint8_t i = 0; i < 4; i++) _fcWrite(i, 0); }
+
+static inline float _fcStickGeneric(uint16_t us, int dead) {
+  int d = (int)us - 1500;
+  if (abs(d) <= dead) return 0;
+  d += (d > 0) ? -dead : dead;
+  return _fcClamp(d / (500.0f - dead), -1.0f, 1.0f);
+}
+static inline void _fcResetPid() { for (uint8_t i = 0; i < 3; i++) { _fcI[i] = 0; _fcDf[i] = 0; _fcOutPrev[i] = 0; } }
+static inline float _fcSoft(float e) { float a = fabsf(e); return (a >= ANGLE_KNEE_DEG) ? e : e * a / ANGLE_KNEE_DEG; }
+
+inline void fcBegin() {
+  for (uint8_t i = 0; i < 4; i++) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcAttach(_fcPins[i], ESC_FREQ_HZ, ESC_RES_BITS);
+#else
+    ledcSetup(i, ESC_FREQ_HZ, ESC_RES_BITS);
+    ledcAttachPin(_fcPins[i], i);
+#endif
+  }
+  _fcAllOff();
+}
+
+inline bool fcArmed() { return _fcArmed; }
+inline const char *fcWhy() { return _fcWhy; }
+inline float fcThr() { return _fcThrCmd; }
+inline uint16_t fcMotorUs(uint8_t i) { return _fcLastUs[i]; }
+
+inline void fcForceDisarm() {
+  if (_fcArmed) Serial.println("FC: FORCE DISARM");
+  _fcArmed = false; _fcLowSince = 0; _fcLostSince = 0; _fcAllOff();
+}
+
+inline void fcUpdate(float rollDeg, float pitchDeg, const float gyro[3],
+                     const uint16_t rc[4], bool linkOk, bool dataValid, bool armCmd, uint32_t nowMs) {
+  static uint32_t lastUs = 0;
+  uint32_t nowUs = micros();
+  float dt = (nowUs - lastUs) * 1e-6f;
+  lastUs = nowUs;
+  if (dt <= 0 || dt > 0.05f) dt = 0.004f;
+
+  float roll  = SIGN_ANGLE_ROLL  * rollDeg;
+  float pitch = SIGN_ANGLE_PITCH * pitchDeg;
+  bool good = linkOk && dataValid;
+
+  if (!_fcArmed) {
+    _fcAllOff();
+    for (uint8_t i = 0; i < 4; i++) { _fcM[i] = 0; _fcWasOn[i] = false; }
+    _fcStab = false; _fcThrCmd = 0; _fcTR = _fcTP = _fcTY = 0;
+    bool tiltOk = fabsf(roll) < ARM_MAX_TILT_DEG && fabsf(pitch) < ARM_MAX_TILT_DEG;
+    bool thrLow = rc[3] < ARM_THROTTLE_US;
+    bool centered = abs((int)rc[0] - 1500) <= ARM_CENTER_TOL_US && abs((int)rc[1] - 1500) <= ARM_CENTER_TOL_US &&
+                    abs((int)rc[2] - 1500) <= ARM_CENTER_TOL_US;
+#if NO_ARM_CHECKS
+    bool ok = good;
+#else
+    bool ok = good && armCmd && tiltOk && thrLow && centered;
+#endif
+    _fcWhy = !good ? "no-link-or-invalid" : (!armCmd ? "tx-arm-switch-off" : !tiltOk ? "tilt-over-15deg" : (!thrLow ? "throttle-not-low" : (!centered ? "sticks-not-centered" : "holding-to-arm")));
+    if (ok) {
+      if (_fcLowSince == 0) _fcLowSince = nowMs ? nowMs : 1;
+      if (nowMs - _fcLowSince >= (NO_ARM_CHECKS ? 0UL : (uint32_t)ARM_HOLD_MS)) {
+        _fcArmed = true; _fcLostSince = 0; _fcThrHold = 0; _fcThrCmd = 0; _fcResetPid();
+        Serial.println("FC: ARMED"); _fcWhy = "armed";
+      }
+    } else {
+      _fcLowSince = 0;
+    }
+    return;
+  }
+
+  if (!NO_ARM_CHECKS && DISARM_TILT_DEG > 0 && (fabsf(roll) > DISARM_TILT_DEG || fabsf(pitch) > DISARM_TILT_DEG)) {
+    _fcArmed = false; _fcLowSince = 0; _fcAllOff(); Serial.println("FC: DISARM tilt"); return;
+  }
+
+  float thr;
+  if (good) {
+    _fcLostSince = 0;
+#if THROTTLE_MODE == 1
+    float x = _fcStickGeneric(rc[3], THR_DEADBAND_US);
+    x = _fcExpo(x, THR_EXPO);
+    float rate = (x >= 0) ? x * THR_CLIMB_PER_S : x * THR_DESCEND_PER_S;
+    _fcThrCmd = _fcClamp(_fcThrCmd + rate * dt, 0.0f, MOTOR_MAX_FRAC);
+#else
+    float target;
+#if THROTTLE_MODE == 2
+    float x = _fcStickGeneric(rc[3], THR_DEADBAND_US);
+    target = (x >= 0) ? HOVER_THR + x * (MOTOR_MAX_FRAC - HOVER_THR)
+                      : HOVER_THR + x * HOVER_THR;
+#else
+    target = _fcClamp((rc[3] - 1000) / 1000.0f, 0.0f, 1.0f) * MOTOR_MAX_FRAC;
+#endif
+    float step = ((target > _fcThrCmd) ? THR_UP_SLEW : THR_DOWN_SLEW) * dt;
+    if (target > _fcThrCmd) _fcThrCmd = fminf(target, _fcThrCmd + step);
+    else                    _fcThrCmd = fmaxf(target, _fcThrCmd - step);
+#endif
+    thr = _fcThrCmd;
+    _fcThrHold = thr;
+  } else {
+    if (_fcLostSince == 0) _fcLostSince = nowMs ? nowMs : 1;
+    uint32_t lost = nowMs - _fcLostSince;
+    if (lost < LINK_LOSS_MS) {
+      thr = _fcThrHold;
+    } else {
+      float t = (lost - LINK_LOSS_MS) / (float)DESCENT_MS;
+      thr = _fcThrHold * (1.0f - t);
+      if (thr < LOW_THR_NO_STAB) {
+        _fcArmed = false; _fcLowSince = 0; _fcAllOff();
+        Serial.println("FC: link lost, descent done, DISARMED");
+        return;
+      }
+    }
+    _fcThrCmd = thr;
+  }
+
+  float tRoll = 0, tPitch = 0, tYaw = 0;
+  if (good) {
+    tRoll  = SIGN_STICK_ROLL  * _fcExpo(_fcStickGeneric(rc[0], STICK_DEADBAND_US), STICK_EXPO) * MAX_ANGLE_DEG;
+    tPitch = SIGN_STICK_PITCH * _fcExpo(_fcStickGeneric(rc[1], STICK_DEADBAND_US), STICK_EXPO) * MAX_ANGLE_DEG;
+    tYaw   = SIGN_STICK_YAW   * _fcExpo(_fcStickGeneric(rc[2], STICK_DEADBAND_US), YAW_EXPO)   * MAX_YAW_RATE_DPS;
+  }
+  float prTR = _fcTR, prTP = _fcTP;
+  _fcTR += SP_LP * (tRoll  - _fcTR);
+  _fcTP += SP_LP * (tPitch - _fcTP);
+  _fcTY += SP_LP * (tYaw   - _fcTY);
+  float ffR = FF_GAIN * (_fcTR - prTR) / dt;
+  float ffP = FF_GAIN * (_fcTP - prTP) / dt;
+
+  const float stabOn  = mpuTest ? 0.04f : STAB_ON_THR;
+  const float stabOff = mpuTest ? 0.03f : STAB_OFF_THR;
+  if (_fcStab) { if (thr < stabOff) _fcStab = false; }
+  else         { if (thr > stabOn)  _fcStab = true;  }
+  if (!_fcStab) {
+    _fcResetPid();
+    _fcPrevG[0] = SIGN_GYRO_ROLL * gyro[0]; _fcPrevG[1] = SIGN_GYRO_PITCH * gyro[1]; _fcPrevG[2] = SIGN_GYRO_YAW * gyro[2];
+    for (uint8_t i = 0; i < 4; i++) {
+      if (thr < ZERO_THR_OFF) { _fcM[i] = 0; _fcWasOn[i] = false; _fcWrite(i, 0); }
+      else {
+        if (!_fcWasOn[i]) { _fcWasOn[i] = true; _fcKick[i] = nowMs + KICK_MS; }
+        _fcM[i] = _fcIdle[i];
+        _fcWriteMapped(i, _fcIdle[i] + ((int32_t)(_fcKick[i] - nowMs) > 0 ? KICK_ADD : 0.0f));
+      }
+    }
+    return;
+  }
+
+  float rRate = _fcClamp(ANGLE_P * _fcSoft(_fcTR - roll)  + ffR, -MAX_RATE_DPS, MAX_RATE_DPS);
+  float pRate = _fcClamp(ANGLE_P * _fcSoft(_fcTP - pitch) + ffP, -MAX_RATE_DPS, MAX_RATE_DPS);
+  float yRate = _fcTY;
+
+  float g[3] = { SIGN_GYRO_ROLL * gyro[0], SIGN_GYRO_PITCH * gyro[1], SIGN_GYRO_YAW * gyro[2] };
+  float want[3] = { rRate, pRate, yRate };
+  float kp[3] = { RATE_KP, RATE_KP, YAW_KP };
+  float ki[3] = { RATE_KI, RATE_KI, YAW_KI };
+  float kd[3] = { RATE_KD, RATE_KD, 0 };
+  float lim[3] = { MIX_LIMIT, MIX_LIMIT, YAW_LIMIT };
+  float out[3];
+  for (uint8_t i = 0; i < 3; i++) {
+    float err = want[i] - g[i];
+    _fcI[i] = _fcClamp(_fcI[i] + ki[i] * err * dt, -I_LIMIT, I_LIMIT);
+    float d = -(g[i] - _fcPrevG[i]) / dt;
+    _fcDf[i] += 0.2f * (d - _fcDf[i]);
+    _fcPrevG[i] = g[i];
+    float o = _fcClamp(kp[i] * err + _fcI[i] + kd[i] * _fcDf[i], -lim[i], lim[i]);
+    float step = MIX_SLEW_PER_S * dt;
+    o = _fcOutPrev[i] + _fcClamp(o - _fcOutPrev[i], -step, step);
+    _fcOutPrev[i] = o;
+    out[i] = o;
+  }
+
+  float blend = mpuTest ? 1.0f : _fcClamp((thr - LAUNCH_EQUAL_THR) / LAUNCH_BLEND, 0.0f, 1.0f);
+  if (blend <= 0.0f) { for (uint8_t i = 0; i < 3; i++) _fcI[i] = 0; }
+  for (uint8_t i = 0; i < 3; i++) out[i] *= blend;
+
+  float rollC = out[0], pitchC = out[1], yawC = MOTOR_YAW_SIGN * out[2];
+  float m[4];
+  m[0] = thr - rollC - pitchC + yawC;
+  m[1] = thr - rollC + pitchC - yawC;
+  m[2] = thr + rollC + pitchC + yawC;
+  m[3] = thr + rollC - pitchC - yawC;
+
+  float lift = 0;
+  for (uint8_t i = 0; i < 4; i++) { float need = (_fcIdle[i] + RUN_EXTRA) / _fcGain[i] - m[i]; if (need > lift) lift = need; }
+  if (lift > 0) for (uint8_t i = 0; i < 4; i++) m[i] += lift;
+
+  float mx = fmaxf(fmaxf(m[0], m[1]), fmaxf(m[2], m[3]));
+  if (mx > MOTOR_MAX_FRAC) { float sh = mx - MOTOR_MAX_FRAC; for (uint8_t i = 0; i < 4; i++) m[i] -= sh; }
+
+  for (uint8_t i = 0; i < 4; i++) {
+    float target = _fcClamp(m[i] * _fcGain[i], _fcIdle[i], MOTOR_MAX_FRAC);
+    _fcM[i] += MOTOR_LP * (target - _fcM[i]);
+    _fcWriteMapped(i, _fcM[i]);
+  }
+}
+
+static const uint8_t txMac[6] = {0xC8, 0xC9, 0xA3, 0x09, 0xEC, 0x1F};
+static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+static Pkt lastPkt;
+static volatile uint32_t lastPktMs = 0, anyCount = 0, goodCount = 0, badCount = 0;
+
+static uint8_t crcOf(const Pkt &p) {
+  const uint8_t *b = (const uint8_t *)&p; uint8_t c = 0;
+  for (size_t i = 0; i < sizeof(Pkt) - 2; i++) c ^= b[i];
+  return c;
+}
+
+static void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  anyCount++;
+  const uint8_t *mac = info->src_addr;
+  if (len == (int)sizeof(Pkt)) {
+    Pkt p; memcpy(&p, data, sizeof(p));
+    if (memcmp(mac, txMac, 6) != 0) { badCount++; return; }
+    if (p.magic != CTRL_MAGIC || p.crc != crcOf(p)) { badCount++; return; }
+    portENTER_CRITICAL(&mux);
+    lastPkt = p; lastPktMs = millis();
+    portEXIT_CRITICAL(&mux);
+    goodCount++;
+    return;
+  }
+  badCount++;
+}
+
+static bool imuOk = false, orientOk = false, levelOk = false;
+static uint32_t imuLastOkMs = 0, imuLastUs = 0;
+static float gyroBias[3] = {0, 0, 0};
+static float accRef[3] = {0, 0, 16384};
+static float rollTrim = 0, pitchTrim = 0;
+static float rollDeg = 0, pitchDeg = 0, gyroDps[3] = {0, 0, 0};
+static bool imuInitAngle = false;
+
+static int oAx[3] = {0, 1, 2};
+static int oSg[3] = {1, 1, 1};
+static Preferences prefs;
+static bool orientLearnedNow = false;
+
+static inline void toBody(const float s[3], float b[3]) {
+  for (int i = 0; i < 3; i++) b[i] = oSg[i] * s[oAx[i]];
+}
+
+static bool mpuWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(MPU_ADDR); Wire.write(reg); Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+static bool mpuRead(int16_t raw[7]) {
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14) return false;
+  for (int i = 0; i < 7; i++) { uint8_t h = Wire.read(), l = Wire.read(); raw[i] = (int16_t)((h << 8) | l); }
+  return true;
+}
+static bool mpuInit() {
+  if (!mpuWrite(0x6B, 0x80)) return false;
+  delay(100);
+  if (!mpuWrite(0x6B, 0x01)) return false;
+  delay(10);
+  mpuWrite(0x1A, 0x03);
+  mpuWrite(0x19, 0x00);
+  mpuWrite(0x1B, 0x08);
+  mpuWrite(0x1C, 0x00);
+  return true;
+}
+static bool calibrateGyro() {
+  for (int attempt = 0; attempt < 5; attempt++) {
+    long sum[3] = {0, 0, 0}; int mn[3] = {32767, 32767, 32767}, mx[3] = {-32768, -32768, -32768};
+    int n = 0; int16_t r[7]; double aS[3] = {0, 0, 0};
+    for (int i = 0; i < 400; i++) {
+      if (mpuRead(r)) {
+        for (int a = 0; a < 3; a++) { int v = r[4 + a]; sum[a] += v; if (v < mn[a]) mn[a] = v; if (v > mx[a]) mx[a] = v; }
+        for (int a = 0; a < 3; a++) aS[a] += r[a];
+        n++;
+      }
+      delay(2);
+    }
+    if (n < 300) continue;
+    bool still = true;
+    for (int a = 0; a < 3; a++) if (mx[a] - mn[a] > 400) still = false;
+    if (still) {
+      for (int a = 0; a < 3; a++) { gyroBias[a] = (float)sum[a] / n; accRef[a] = (float)(aS[a] / n); }
+      return true;
+    }
+    Serial.println("IMU: moving during gyro calibration, retrying...");
+  }
+  return false;
+}
+
+static void computeTrim() {
+  float b[3]; toBody(accRef, b);
+  rollTrim  = atan2f(b[1], b[2]) * 57.29578f;
+  pitchTrim = atan2f(-b[0], sqrtf(b[1] * b[1] + b[2] * b[2])) * 57.29578f;
+  Serial.printf("Level trim captured: roll=%.1f pitch=%.1f deg (drone must be level at power-up)\n", rollTrim, pitchTrim);
+  levelOk = fabsf(rollTrim) <= MAX_POWERUP_TILT_DEG && fabsf(pitchTrim) <= MAX_POWERUP_TILT_DEG;
+  if (!levelOk) Serial.println("NOT LEVEL at power-up (over 10 deg) -> will not arm. Put the drone flat and power it again.");
+}
+
+static void printOrient() {
+  const char *nm = "XYZ";
+  Serial.printf("Mounting: nose=%c%c  left=%c%c  up=%c%c  (sensor axes)\n",
+    oSg[0] > 0 ? '+' : '-', nm[oAx[0]], oSg[1] > 0 ? '+' : '-', nm[oAx[1]], oSg[2] > 0 ? '+' : '-', nm[oAx[2]]);
+}
+
+static bool learnOrientation() {
+  Serial.println("=== ORIENTATION SETUP (one time) ===");
+  float lvl[3] = {accRef[0], accRef[1], accRef[2]};
+  int uAx = 0;
+  for (int a = 1; a < 3; a++) if (fabsf(lvl[a]) > fabsf(lvl[uAx])) uAx = a;
+  int uSg = lvl[uAx] > 0 ? 1 : -1;
+
+  uint32_t t0 = millis(), lastMsg = 0;
+  int okCount = 0; float tilt[3] = {0, 0, 0};
+  while (millis() - t0 < 90000UL) {
+    if (millis() - lastMsg > 4000) {
+      lastMsg = millis();
+      Serial.println("Now TILT THE NOSE DOWN about 40 degrees and HOLD STILL...");
+    }
+    float sum[3] = {0, 0, 0}; int mn[3] = {32767, 32767, 32767}, mx[3] = {-32768, -32768, -32768}; int n = 0;
+    for (int i = 0; i < 50; i++) {
+      int16_t r[7];
+      if (mpuRead(r)) {
+        for (int a = 0; a < 3; a++) { sum[a] += r[a]; if (r[a] < mn[a]) mn[a] = r[a]; if (r[a] > mx[a]) mx[a] = r[a]; }
+        n++;
+      }
+      delay(4);
+    }
+    if (n < 40) continue;
+    bool still = true;
+    for (int a = 0; a < 3; a++) if (mx[a] - mn[a] > 1500) still = false;
+    float m[3]; for (int a = 0; a < 3; a++) m[a] = sum[a] / n;
+    float best = 0;
+    for (int a = 0; a < 3; a++) if (a != uAx && fabsf(m[a] - lvl[a]) > best) best = fabsf(m[a] - lvl[a]);
+    if (still && best > 4500) { okCount++; for (int a = 0; a < 3; a++) tilt[a] = m[a]; }
+    else okCount = 0;
+    if (okCount >= 3) break;
+  }
+  if (okCount < 3) { Serial.println("ORIENT: no clear nose-down tilt seen. Will NOT arm. Reboot and try again."); return false; }
+
+  int fAx = -1; float best = 0;
+  for (int a = 0; a < 3; a++) {
+    if (a == uAx) continue;
+    float d = tilt[a] - lvl[a];
+    if (fabsf(d) > best) { best = fabsf(d); fAx = a; }
+  }
+  if (fAx < 0) return false;
+  int fSg = (tilt[fAx] - lvl[fAx]) < 0 ? 1 : -1;
+
+  int U[3] = {0, 0, 0}, F[3] = {0, 0, 0}, L[3];
+  U[uAx] = uSg; F[fAx] = fSg;
+  L[0] = U[1] * F[2] - U[2] * F[1];
+  L[1] = U[2] * F[0] - U[0] * F[2];
+  L[2] = U[0] * F[1] - U[1] * F[0];
+  int lAx = 0; for (int a = 1; a < 3; a++) if (L[a] != 0) lAx = a;
+  int lSg = L[lAx];
+
+  oAx[0] = fAx; oSg[0] = fSg;
+  oAx[1] = lAx; oSg[1] = lSg;
+  oAx[2] = uAx; oSg[2] = uSg;
+
+  prefs.putInt("fa", fAx); prefs.putInt("fs", fSg);
+  prefs.putInt("la", lAx); prefs.putInt("ls", lSg);
+  prefs.putInt("ua", uAx); prefs.putInt("us", uSg);
+  prefs.putInt("ok", 1);
+  orientLearnedNow = true;
+  Serial.println("ORIENT saved (remembered after power-off).");
+  printOrient();
+  return true;
+}
+
+static bool loadOrLearnOrientation() {
+  prefs.begin("imu", false);
+  if (!ORIENT_RESET && prefs.getInt("ok", 0) == 1) {
+    oAx[0] = prefs.getInt("fa", 0); oSg[0] = prefs.getInt("fs", 1);
+    oAx[1] = prefs.getInt("la", 1); oSg[1] = prefs.getInt("ls", 1);
+    oAx[2] = prefs.getInt("ua", 2); oSg[2] = prefs.getInt("us", 1);
+    printOrient();
+    return true;
+  }
+  return learnOrientation();
+}
+
+static bool imuUpdate() {
+  uint32_t nowUs = micros();
+  if (nowUs - imuLastUs < 4000) return false;
+  float dt = (nowUs - imuLastUs) * 1e-6f; imuLastUs = nowUs;
+  if (dt > 0.05f) dt = 0.004f;
+  int16_t r[7];
+  if (!mpuRead(r)) { if (millis() - imuLastOkMs > 100) imuOk = false; return false; }
+  float as[3] = { (float)r[0], (float)r[1], (float)r[2] };
+  float gs[3] = { (r[4] - gyroBias[0]) / 65.5f, (r[5] - gyroBias[1]) / 65.5f, (r[6] - gyroBias[2]) / 65.5f };
+  float ab[3], gb[3];
+  toBody(as, ab); toBody(gs, gb);
+  float accRoll  = atan2f(ab[1], ab[2]) * 57.29578f - rollTrim;
+  float accPitch = atan2f(-ab[0], sqrtf(ab[1] * ab[1] + ab[2] * ab[2])) * 57.29578f - pitchTrim;
+  if (!imuInitAngle) { rollDeg = accRoll; pitchDeg = accPitch; imuInitAngle = true; }
+  float aMag = sqrtf(as[0] * as[0] + as[1] * as[1] + as[2] * as[2]) / 16384.0f;
+  float aErr = fabsf(aMag - 1.0f);
+  float kAcc = (aErr > 0.20f) ? 0.0f : 0.005f * (1.0f - aErr / 0.20f);
+  rollDeg  = (1.0f - kAcc) * (rollDeg  + gb[0] * dt) + kAcc * accRoll;
+  pitchDeg = (1.0f - kAcc) * (pitchDeg + gb[1] * dt) + kAcc * accPitch;
+  gyroDps[0] = gb[0]; gyroDps[1] = gb[1]; gyroDps[2] = -gb[2];
+  imuOk = orientOk && levelOk; imuLastOkMs = millis();
+  return true;
+}
+
+static Preferences motorPrefs;
+static bool fastPrint = false;
+static bool imuTest = false;
+static char cmdBuf[24];
+static uint8_t cmdLen = 0;
+
+static int gpioToMotor(int g) { for (int i = 0; i < 4; i++) if (_fcPins[i] == g) return i; return -1; }
+static void idleSave() {
+  motorPrefs.begin("motor", false);
+  for (int i = 0; i < 4; i++) { char k[4] = { 'i', (char)('0' + i), 0, 0 }; motorPrefs.putFloat(k, _fcIdle[i]); }
+  for (int i = 0; i < 4; i++) { char k[4] = { 'g', (char)('0' + i), 0, 0 }; motorPrefs.putFloat(k, _fcGain[i]); }
+  for (int i = 0; i < 4; i++) { char k[4] = { 'o', (char)('0' + i), 0, 0 }; motorPrefs.putInt(k, _fcOff[i]); }
+  for (int i = 0; i < 4; i++) { char k[4] = { 'l', (char)('0' + i), 0, 0 }; motorPrefs.putInt(k, _fcCL[i]); }
+  for (int i = 0; i < 4; i++) { char k[4] = { 'h', (char)('0' + i), 0, 0 }; motorPrefs.putInt(k, _fcCH[i]); }
+  motorPrefs.putInt("bs", bootSeqOn ? 1 : 0);
+  motorPrefs.putInt("ok", 1);
+  motorPrefs.end();
+}
+static void idleLoad() {
+  motorPrefs.begin("motor", false);
+  if (motorPrefs.getInt("ok", 0) == 1) {
+    for (int i = 0; i < 4; i++) {
+      char k[4] = { 'i', (char)('0' + i), 0, 0 };
+      float v = motorPrefs.getFloat(k, _fcIdle[i]);
+      _fcIdle[i] = _fcClamp(v, 0.0f, 0.40f);
+      char kg[4] = { 'g', (char)('0' + i), 0, 0 };
+      _fcGain[i] = _fcClamp(motorPrefs.getFloat(kg, 1.0f), 0.70f, 1.50f);
+      char ko[4] = { 'o', (char)('0' + i), 0, 0 };
+      _fcOff[i] = constrain(motorPrefs.getInt(ko, 0), OFF_MIN_US, OFF_MAX_US);
+      const int dl[4] = CAL_LOW_DEF, dh[4] = CAL_HIGH_DEF;
+      char kl[4] = { 'l', (char)('0' + i), 0, 0 }, kh[4] = { 'h', (char)('0' + i), 0, 0 };
+      _fcCL[i] = constrain(motorPrefs.getInt(kl, dl[i]), CAL_OFF_MIN, CAL_OFF_MAX);
+      _fcCH[i] = constrain(motorPrefs.getInt(kh, dh[i]), CAL_OFF_MIN, CAL_OFF_MAX);
+    }
+    bootSeqOn = motorPrefs.getInt("bs", 0) == 1;
+  }
+  if (motorPrefs.getInt("v14", 0) != 1) {
+    for (int i = 0; i < 4; i++) {
+      _fcIdle[i] = (CAL_LOW_REF - ESC_MIN_US) / 1000.0f;
+      char k[4] = { 'i', (char)('0' + i), 0, 0 }; motorPrefs.putFloat(k, _fcIdle[i]);
+    }
+    motorPrefs.putInt("ok", 1); motorPrefs.putInt("v14", 1);
+  }
+  motorPrefs.end();
+}
+static void idlePrint() {
+  Serial.print("Idle (us):");
+  for (int i = 0; i < 4; i++) Serial.printf("  GPIO%d=%d", _fcPins[i], (int)(ESC_MIN_US + _fcIdle[i] * 1000.0f));
+  Serial.println();
+}
+static void gainPrint() {
+  Serial.print("Thrust trim:");
+  for (int i = 0; i < 4; i++) Serial.printf("  GPIO%d=%.3f", _fcPins[i], _fcGain[i]);
+  Serial.println();
+}
+static void offPrint() {
+  Serial.print("Manual trim (us, on top of the calibration curve):");
+  for (int i = 0; i < 4; i++) Serial.printf("  GPIO%d=%+d", _fcPins[i], _fcOff[i]);
+  Serial.println();
+}
+static void motorTest(int idx) {
+  if (fcArmed()) { Serial.println("Motor test only works while DISARMED."); return; }
+  while (Serial.available()) Serial.read();
+  Serial.printf("GPIO%d: ramping slowly, PROPS OFF. Send any key the moment the motor starts to spin (x = cancel).\n", _fcPins[idx]);
+  for (int us = 1000; us <= 1400; us += 5) {
+    _fcWriteUs(idx, (float)us);
+    uint32_t t0 = millis();
+    while (millis() - t0 < 250) {
+      if (Serial.available()) {
+        char ch = Serial.read();
+        while (Serial.available()) Serial.read();
+        _fcWriteUs(idx, (float)ESC_MIN_US);
+        if (ch == 'x' || ch == 'X') { Serial.println("Motor test cancelled, nothing saved."); return; }
+        _fcIdle[idx] = (CAL_LOW_REF - ESC_MIN_US) / 1000.0f;
+        _fcCL[idx] = constrain(us + 15 - CAL_LOW_REF, CAL_OFF_MIN, CAL_OFF_MAX);
+        idleSave();
+        Serial.printf("It started at about %d us. GPIO%d will idle at %d us (LOW offset %+d). Fine-tune with cal.\n", us, _fcPins[idx], CAL_LOW_REF + _fcCL[idx], _fcCL[idx]);
+        return;
+      }
+      delay(5);
+    }
+  }
+  _fcWriteUs(idx, (float)ESC_MIN_US);
+  Serial.printf("GPIO%d never spun up to 1400 us. Check its signal wire, power and ESC (beeps), then try again.\n", _fcPins[idx]);
+}
+static const char *motorName(int i);
+#define TS_START_US  1040
+#define TS_MAX_US    1400
+#define TS_STEP_US   5
+#define TS_STEP_MS   300UL
+static void motorTestAll(int margin) {
+  if (fcArmed()) { Serial.println("Motor test only works while DISARMED."); return; }
+  if (margin < 0) margin = 0;
+  if (margin > 60) margin = 60;
+  static const uint8_t ord[4] = { 3, 0, 2, 1 };
+  int  found[4] = { 0, 0, 0, 0 };
+  bool have[4]  = { false, false, false, false };
+  while (Serial.available()) Serial.read();
+  _fcAllOff();
+  Serial.println("=== START TEST, all motors one by one (PROPS OFF) ===");
+  Serial.println("Send s the moment the motor BARELY starts to turn.  n = skip   b = back 5 us   x = cancel");
+  for (int k = 0; k < 4; k++) {
+    int idx = ord[k];
+    Serial.printf("[%d/4] GPIO%d (%s) ramping up...\n", k + 1, _fcPins[idx], motorName(idx));
+    int  us = TS_START_US;
+    bool done = false;
+    while (!done && us <= TS_MAX_US) {
+      _fcWriteUs(idx, (float)us);
+      Serial.printf("  %d us\n", us);
+      uint32_t t0 = millis();
+      bool stepBack = false;
+      while (millis() - t0 < TS_STEP_MS) {
+        if (Serial.available()) {
+          char ch = Serial.read();
+          while (Serial.available()) Serial.read();
+          if (ch == 's' || ch == 'S') { found[idx] = us; have[idx] = true; done = true; break; }
+          if (ch == 'n' || ch == 'N') { done = true; break; }
+          if (ch == 'x' || ch == 'X') { _fcAllOff(); Serial.println("Start test cancelled, nothing saved."); return; }
+          if (ch == 'b' || ch == 'B') { stepBack = true; break; }
+        }
+        delay(5);
+      }
+      if (done) break;
+      if (stepBack) { us -= TS_STEP_US; if (us < TS_START_US) us = TS_START_US; }
+      else          { us += TS_STEP_US; }
+    }
+    _fcAllOff();
+    if (have[idx]) Serial.printf("  GPIO%d starts at about %d us.\n", _fcPins[idx], found[idx]);
+    else if (us > TS_MAX_US) Serial.printf("  GPIO%d never spun up to %d us. Check its signal wire, power and ESC (beeps).\n", _fcPins[idx], TS_MAX_US);
+    else Serial.printf("  GPIO%d skipped.\n", _fcPins[idx]);
+    delay(700);
+  }
+  int n = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!have[i]) continue;
+    _fcIdle[i] = (CAL_LOW_REF - ESC_MIN_US) / 1000.0f;
+    _fcCL[i] = constrain(found[i] + margin - CAL_LOW_REF, CAL_OFF_MIN, CAL_OFF_MAX);
+    n++;
+  }
+  if (n) idleSave();
+  Serial.printf("=== Done, %d motor(s) saved, margin %d us. Idle now:", n, margin);
+  for (int i = 0; i < 4; i++) Serial.printf("  GPIO%d=%d", _fcPins[i], CAL_LOW_REF + _fcCL[i]);
+  Serial.println(" us ===");
+}
+#define TEST_MAX_US  1400
+#define TEST_HOLD_MS 8000UL
+static bool testMode = false;
+static bool testSpinning = false;
+static uint32_t testUntil = 0;
+static const char *motorName(int i) {
+  static const char *n[4] = { "front-right", "rear-right", "rear-left", "front-left" };
+  return n[i];
+}
+static void testStop() { _fcAllOff(); testSpinning = false; }
+static void testTick() {
+  if (testSpinning && millis() > testUntil) { testStop(); Serial.println("Test: 8 s passed, motors stopped."); }
+}
+static void testSpin(int idx, int us) {
+  us = (int)_fcClamp((float)us, 1000.0f, (float)TEST_MAX_US);
+  _fcWriteUs(idx, (float)us);
+  testSpinning = true; testUntil = millis() + TEST_HOLD_MS;
+  Serial.printf("GPIO%d (%s) = %d us\n", _fcPins[idx], motorName(idx), us);
+}
+static void testSeq(int us) {
+  us = (int)_fcClamp((float)us, 1050.0f, (float)TEST_MAX_US);
+  static const uint8_t ord[4] = { 3, 0, 2, 1 };
+  Serial.printf("Sequence at %d us, 2 s each. Send x to cancel.\n", us);
+  for (int k = 0; k < 4; k++) {
+    int idx = ord[k];
+    _fcAllOff();
+    _fcWriteUs(idx, (float)us);
+    Serial.printf("  GPIO%d (%s) now...\n", _fcPins[idx], motorName(idx));
+    uint32_t t0 = millis();
+    while (millis() - t0 < 2000) {
+      if (Serial.available()) {
+        char ch = Serial.read();
+        if (ch == 'x' || ch == 'X') { while (Serial.available()) Serial.read(); testStop(); Serial.println("Sequence cancelled."); return; }
+      }
+      delay(5);
+    }
+  }
+  testStop();
+  Serial.println("Sequence done. Which motors did NOT spin?");
+}
+
+#define CAL_HOLD_MS 30000UL
+static bool calMode = false;
+static int  calPt = 0;
+static uint32_t calUntil = 0;
+static void calPrint() {
+  Serial.printf("LOW  (%d us): FL %+d  FR %+d  RL %+d  RR %+d\n", CAL_LOW_REF,  _fcCL[3], _fcCL[0], _fcCL[2], _fcCL[1]);
+  Serial.printf("HIGH (%d us): FL %+d  FR %+d  RL %+d  RR %+d   [%s]\n", CAL_HIGH_REF, _fcCH[3], _fcCH[0], _fcCH[2], _fcCH[1],
+                calPt == 1 ? "spinning LOW" : calPt == 2 ? "spinning HIGH" : "stopped");
+}
+static void calSpin() {
+  if (calPt == 0) { _fcAllOff(); return; }
+  float v = ((calPt == 2 ? CAL_HIGH_REF : CAL_LOW_REF) - ESC_MIN_US) / 1000.0f;
+  for (uint8_t i = 0; i < 4; i++) _fcWriteMapped(i, v);
+}
+static void calStopMotors() { calPt = 0; _fcAllOff(); }
+static void calEnter() {
+  if (fcArmed()) { Serial.println("Drone is armed. Switch the TX off to disarm first."); return; }
+  testMode = false; calMode = true; calPt = 0; _fcAllOff();
+  Serial.println("=== LIVE CALIBRATION (PROPS OFF) ===");
+  Serial.println("1 = spin all at LOW point, 2 = spin all at HIGH point, 0 = stop");
+  Serial.println("q/a FL(g3) +/-   w/s FR(g5) +/-   e/d RL(g1) +/-   r/f RR(g0) +/-   (UPPERCASE = big step)");
+  Serial.println("p = print   k = SAVE + exit   x = exit without saving. Motors stop by themselves after 30 s without a key.");
+  calPrint();
+}
+static void calKey(char ch) {
+  if (ch == '\n' || ch == '\r') return;
+  calUntil = millis() + CAL_HOLD_MS;
+  int step = (ch >= 'A' && ch <= 'Z') ? 20 : 5;
+  char lc = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+  int idx = -1, sgn = 0;
+  switch (lc) {
+    case 'q': idx = 3; sgn = +1; break;   case 'a': idx = 3; sgn = -1; break;
+    case 'w': idx = 0; sgn = +1; break;   case 's': idx = 0; sgn = -1; break;
+    case 'e': idx = 2; sgn = +1; break;   case 'd': idx = 2; sgn = -1; break;
+    case 'r': idx = 1; sgn = +1; break;   case 'f': idx = 1; sgn = -1; break;
+    case '1': calPt = 1; calSpin(); calPrint(); return;
+    case '2': calPt = 2; calSpin(); calPrint(); return;
+    case '0': calStopMotors(); calPrint(); return;
+    case 'p': calPrint(); return;
+    case 'k':
+      for (int i = 0; i < 4; i++) _fcIdle[i] = (CAL_LOW_REF - ESC_MIN_US) / 1000.0f;
+      idleSave(); calStopMotors(); calMode = false;
+      Serial.println("Calibration SAVED. Idle = LOW point. Normal flight code running."); calPrint(); return;
+    case 'x':
+      calStopMotors(); calMode = false; idleLoad();
+      Serial.println("Calibration mode off, nothing new saved."); return;
+    default: return;
+  }
+  if (calPt == 0) { Serial.println("Press 1 (LOW) or 2 (HIGH) first so the motors spin."); return; }
+  int *arr = (calPt == 2) ? _fcCH : _fcCL;
+  arr[idx] = constrain(arr[idx] + sgn * step, CAL_OFF_MIN, CAL_OFF_MAX);
+  calSpin(); calPrint();
+}
+static void calTick() {
+  if (calPt && millis() > calUntil) { calStopMotors(); Serial.println("Cal: 30 s without a key, motors stopped (press 1 or 2 to spin again)."); }
+}
+
+static void imuTick(bool newSample, uint32_t now) {
+  static uint32_t lastP = 0, lastRateMs = 0;
+  static uint16_t cnt = 0, rate = 0;
+  if (newSample) cnt++;
+  if (now - lastRateMs >= 1000) { rate = cnt; cnt = 0; lastRateMs = now; }
+  if (now - lastP < 200) return;
+  lastP = now;
+  if (!imuOk) {
+    Serial.printf("IMU NOT OK (orientation=%d level=%d samples/s=%u). Check the MPU6050: SDA=GPIO8, SCL=GPIO9, 3V3, GND.\n", orientOk, levelOk, (unsigned)rate);
+    return;
+  }
+  const float TH = 3.0f;
+  float r = fabsf(rollDeg)  > TH ? rollDeg  : 0.0f;
+  float p = fabsf(pitchDeg) > TH ? pitchDeg : 0.0f;
+  float s[4] = { r + p, r - p, -r - p, -r + p };
+  static const char *sn[4] = { "FR", "RR", "RL", "FL" };
+  char up[48] = "", dn[48] = "";
+  for (int i = 0; i < 4; i++) {
+    char *b = s[i] > 0 ? up : (s[i] < 0 ? dn : nullptr);
+    if (!b) continue;
+    size_t n = strlen(b);
+    snprintf(b + n, 48 - n, "GPIO%d(%s) ", _fcPins[i], sn[i]);
+  }
+  const char *a = r > 0 ? "RIGHT side down" : (r < 0 ? "LEFT side down" : "");
+  const char *b2 = p > 0 ? "NOSE down" : (p < 0 ? "NOSE up" : "");
+  if (r == 0 && p == 0) Serial.printf("roll=%+6.1f pitch=%+6.1f  LEVEL (no motor change)   gyro=%+4.0f %+4.0f %+4.0f  imu %uHz OK\n",
+                                      rollDeg, pitchDeg, gyroDps[0], gyroDps[1], gyroDps[2], (unsigned)rate);
+  else Serial.printf("roll=%+6.1f pitch=%+6.1f  %s %s -> SPEED UP: %s| slow down: %s  gyro=%+4.0f %+4.0f %+4.0f  imu %uHz OK\n",
+                     rollDeg, pitchDeg, a, b2, up[0] ? up : "- ", dn[0] ? dn : "- ", gyroDps[0], gyroDps[1], gyroDps[2], (unsigned)rate);
+}
+
+static void handleCmd(char *c) {
+  if (c[0] == 'm' && c[1] == 't' && (c[2] == 0 || c[2] == ' ')) {
+    char *sp = strchr(c, ' ');
+    mpuTest = sp ? (atoi(sp + 1) != 0) : !mpuTest;
+    Serial.printf("MPU low-throttle test: %s. %s\n", mpuTest ? "ON" : "OFF",
+      mpuTest ? "Arm from the TX, hold throttle about 5-15%, TILT the drone by hand: the low side motor should speed up. Type v for fast status. PROPS OFF." : "Normal thresholds.");
+    return;
+  }
+  if (!strcmp(c, "v")) { fastPrint = !fastPrint; Serial.printf("Fast status %s\n", fastPrint ? "ON (5 Hz)" : "OFF (1 Hz)"); return; }
+  if (!strcmp(c, "imu")) {
+    imuTest = !imuTest;
+    if (imuTest) { testMode = false; calMode = false; testStop(); fcForceDisarm(); }
+    Serial.printf("IMU TILT TEST %s. %s\n", imuTest ? "ON" : "OFF",
+      imuTest ? "Motors stay OFF. Tilt the drone left / right / nose down / nose up by hand and watch which GPIO would speed up. Send imu or x to stop." : "Normal flight code running.");
+    return;
+  }
+  if (!strcmp(c, "test")) {
+    if (fcArmed()) { Serial.println("Drone is armed. Switch the TX off to disarm first."); return; }
+    testMode = true; testStop();
+    Serial.println("TEST MODE on (flight code paused, PROPS OFF). Commands: m<gpio> <us>, all <us>, seq [us], stop, x = exit. Max 1400 us.");
+    return;
+  }
+  if (!strcmp(c, "x") || !strcmp(c, "exit")) { testMode = false; imuTest = false; testStop(); Serial.println("Test mode off, normal flight code running."); return; }
+  if (c[0] == 'b' && c[1] == 's') {
+    char *sp = strchr(c, ' ');
+    if (sp) { bootSeqOn = atoi(sp + 1) != 0; idleSave(); }
+    Serial.printf("Boot motor sequence: %s\n", bootSeqOn ? "ON (motors spin at every power-up)" : "OFF");
+    return;
+  }
+  if (c[0] == 'g' && c[1] == 'r') { for (int i = 0; i < 4; i++) _fcGain[i] = 1.0f; idleSave(); Serial.println("Thrust trims reset."); gainPrint(); return; }
+  if (c[0] == 'g' && c[1]) {
+    int i = gpioToMotor(atoi(c + 1)); char *sp = strchr(c, ' ');
+    if (i < 0 || !sp) { Serial.println("Usage: g3 1.05  (GPIO, then 0.70 to 1.50)"); return; }
+    _fcGain[i] = _fcClamp(atof(sp + 1), 0.70f, 1.50f); idleSave(); gainPrint(); return;
+  }
+  if (c[0] == 'g') { gainPrint(); return; }
+  if (!strncmp(c, "iall", 4)) {
+    char *sp = strchr(c, ' ');
+    if (!sp) { Serial.println("Usage: iall +10  (relative us, all four motors)"); return; }
+    float d = atof(sp + 1) / 1000.0f;
+    for (int i = 0; i < 4; i++) _fcIdle[i] = _fcClamp(_fcIdle[i] + d, 0.0f, 0.40f);
+    idleSave(); idlePrint(); return;
+  }
+  if (!strcmp(c, "cal")) { calEnter(); return; }
+  if (!strcmp(c, "calr")) {
+    const int dl[4] = CAL_LOW_DEF, dh[4] = CAL_HIGH_DEF;
+    for (int i = 0; i < 4; i++) { _fcCL[i] = dl[i]; _fcCH[i] = dh[i]; _fcOff[i] = 0; }
+    idleSave(); Serial.println("Calibration reset to the firmware defaults."); calPrint(); return;
+  }
+  if (c[0] == 'o' && c[1]) {
+    int i = gpioToMotor(atoi(c + 1)); char *sp = strchr(c, ' ');
+    if (i < 0 || !sp) { Serial.println("Usage: o3 25  (GPIO, then us, -100..300)"); return; }
+    _fcOff[i] = constrain(atoi(sp + 1), OFF_MIN_US, OFF_MAX_US); idleSave(); offPrint(); return;
+  }
+  if (c[0] == 'o') { offPrint(); return; }
+  if ((c[0] == 'u' || c[0] == 'd') && c[1]) {
+    int i = gpioToMotor(atoi(c + 1)); char *sp = strchr(c, ' ');
+    if (i < 0) { Serial.println("Usage: u3 (more power) / d3 (less)  [step us]"); return; }
+    int step = sp ? atoi(sp + 1) : 10; if (step < 1) step = 10;
+    _fcOff[i] = constrain(_fcOff[i] + (c[0] == 'u' ? step : -step), OFF_MIN_US, OFF_MAX_US); idleSave(); offPrint(); return;
+  }
+  if (testMode) {
+    if (!strcmp(c, "stop")) { testStop(); Serial.println("Motors off."); return; }
+    if (!strncmp(c, "seq", 3)) { int us = atoi(c + 3); testSeq(us > 0 ? us : 1150); return; }
+    if (!strncmp(c, "all", 3)) { int us = atoi(c + 3); if (us <= 0) { Serial.println("Usage: all 1150"); return; } for (int i = 0; i < 4; i++) testSpin(i, us); return; }
+    if (c[0] == 'm' && c[1]) {
+      int i = gpioToMotor(atoi(c + 1)); char *sp = strchr(c, ' ');
+      if (i < 0 || !sp) { Serial.println("Usage: m3 1200  (GPIO 3, 5, 0 or 1, then us)"); return; }
+      testSpin(i, atoi(sp + 1)); return;
+    }
+  }
+  if (c[0] == 't' && c[1] == 's' && (c[2] == 0 || c[2] == ' ')) {
+    char *sp = strchr(c, ' ');
+    motorTestAll(sp ? atoi(sp + 1) : 10);
+    return;
+  }
+  if (c[0] == 't' && c[1]) {
+    int i = gpioToMotor(atoi(c + 1));
+    if (i < 0) Serial.println("Use the GPIO number: t3, t5, t0 or t1");
+    else motorTest(i);
+  } else if (c[0] == 'i' && c[1] == 'r') {
+    _fcIdle[0] = IDLE_M1; _fcIdle[1] = IDLE_M2; _fcIdle[2] = IDLE_M3; _fcIdle[3] = IDLE_M4;
+    idleSave(); Serial.println("Idle values reset."); idlePrint();
+  } else if (c[0] == 'i' && c[1]) {
+    int i = gpioToMotor(atoi(c + 1));
+    char *sp = strchr(c, ' ');
+    if (i < 0 || !sp) { Serial.println("Usage: i3 1140   (GPIO number, then us or fraction)"); return; }
+    float v = atof(sp + 1);
+    if (sp[1] == '+' || sp[1] == '-') v = _fcIdle[i] + v / 1000.0f;
+    else if (v > 1.0f) v = (v - ESC_MIN_US) / 1000.0f;
+    _fcIdle[i] = _fcClamp(v, 0.0f, 0.40f);
+    idleSave(); idlePrint();
+  } else if (c[0] == 'i') {
+    idlePrint();
+  } else if (c[0] == 'h' || c[0] == '?') {
+    Serial.println("Commands: imu = IMU tilt test, motors off (shows which GPIO speeds up) | ts = start test of ALL motors one by one (send s when it barely turns) | test = bench test mode | t<gpio> start test of one motor | i<gpio> <us> set idle (i3 1140) | i<gpio> +10 / -10 raise/lower start threshold | iall +10 | i show idle | ir reset | g<gpio> <x> thrust trim | g show | gr reset | o<gpio> <us> power offset | u<gpio>/d<gpio> +/-10us | o show | or reset | mt = MPU low-throttle test on/off | cal = LIVE motor calibration (keys q/a w/s e/d r/f, k saves) | calr reset calibration | v fast status");
+  }
+}
+static void handleSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (calMode) { calKey(ch); continue; }
+    if (ch == '\n' || ch == '\r') { if (cmdLen) { cmdBuf[cmdLen] = 0; handleCmd(cmdBuf); cmdLen = 0; } }
+    else if (cmdLen < sizeof(cmdBuf) - 1) cmdBuf[cmdLen++] = ch;
+  }
+}
+
+static void bootMotorSequence() {
+  Serial.println("BOOT MOTOR SEQUENCE in 3 s - motors will spin! Send any key to skip.");
+  uint32_t t0 = millis();
+  while (millis() - t0 < 3000) { if (Serial.available()) { while (Serial.available()) Serial.read(); Serial.println("Skipped."); return; } delay(10); }
+  while (millis() < 2500) delay(10);
+  static const uint8_t ord[4] = { 3, 0, 2, 1 };
+  for (int k = 0; k < 4; k++) {
+    int idx = ord[k];
+    Serial.printf("  GPIO%d (%s)\n", _fcPins[idx], motorName(idx));
+    _fcWriteUs(idx, ESC_MIN_US + (_fcIdle[idx] + 0.03f) * 1000.0f);
+    delay(600);
+    _fcAllOff();
+    delay(250);
+  }
+  delay(1000);
+  Serial.println("Boot motor sequence done.");
+}
+
+static void servoWriteUs(int us) {
+  uint32_t duty = (uint32_t)us * 16383UL / 20000UL;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(SERVO_PIN, duty);
+#else
+  ledcWrite(4, duty);
+#endif
+}
+static void servoBegin() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(SERVO_PIN, 50, 14);
+#else
+  ledcSetup(4, 50, 14);
+  ledcAttachPin(SERVO_PIN, 4);
+#endif
+  servoWriteUs(SERVO_US_0);
+}
+
+static inline uint16_t chToUs(int16_t v) {
+  if (v < 0) v = 0;
+  if (v > 26400) v = 26400;
+  return (uint16_t)(1000 + (uint32_t)v * 1000UL / 26400UL);
+}
+
+void setup() {
+  fcBegin();
+  servoBegin();
+  Serial.begin(115200);
+  delay(800);
+  idleLoad();
+#if APPLY_CAL_AT_BOOT
+  for (int i = 0; i < 4; i++) _fcOff[i] = 0;
+#endif
+  Serial.println("\nRX_DRN01 ESP32-C3  PROPS OFF for tests");
+  idlePrint();
+  gainPrint();
+  offPrint();
+  Serial.println("LIVE MOTOR CALIBRATION: type cal (props off)");
+  Serial.println("Motor start test: type t3 (or t5, t0, t1). Type h for help.");
+  Serial.printf("Boot motor sequence: %s (bs 1 / bs 0)\n", bootSeqOn ? "ON" : "OFF");
+  if (bootSeqOn) bootMotorSequence();
+
+  Wire.begin(IMU_SDA, IMU_SCL);
+  Wire.setClock(400000);
+  Wire.setTimeOut(5);
+  if (mpuInit()) {
+    Serial.println("MPU6050 init OK - keep the drone STILL and LEVEL, calibrating gyro...");
+    if (calibrateGyro()) {
+      Serial.println("Gyro calibrated");
+      orientOk = loadOrLearnOrientation();
+      if (orientOk) {
+        if (orientLearnedNow) {
+          Serial.println("Orientation learned. Put the drone back LEVEL and keep it STILL...");
+          delay(4000);
+          if (!calibrateGyro()) { orientOk = false; Serial.println("Re-calibration failed -> will not arm"); }
+        }
+        computeTrim();
+        imuLastUs = micros(); imuLastOkMs = millis(); imuOk = levelOk;
+      } else Serial.println("Orientation unknown -> will not arm");
+    } else Serial.println("Gyro calibration FAILED (moving?)  -> will not arm");
+  } else Serial.println("MPU6050 NOT FOUND -> will not arm");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(WIFI_CH, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+  if (esp_now_init() != ESP_OK) Serial.println("ESP-NOW init FAILED");
+  esp_now_register_recv_cb(onRecv);
+  Serial.printf("ESP-NOW ready  MAC %s  CH %d\n", WiFi.macAddress().c_str(), WIFI_CH);
+}
+
+void loop() {
+  handleSerial();
+  uint32_t now = millis();
+  bool newSample = imuUpdate();
+
+  Pkt p; uint32_t pktMs;
+  portENTER_CRITICAL(&mux);
+  p = lastPkt; pktMs = lastPktMs;
+  portEXIT_CRITICAL(&mux);
+
+  bool havePkt = pktMs != 0;
+  bool linkOk = havePkt && (now - pktMs) < LINK_FRESH_MS;
+  bool valid  = linkOk && !(p.flags & FLAG_INVALID);
+
+  uint16_t rc[4];
+  for (int i = 0; i < 4; i++) rc[i] = linkOk ? chToUs(p.ch[i]) : (i == 3 ? 1000 : 1500);
+
+  static bool killLatch = false;
+  bool flagKill = linkOk && (p.flags & FLAG_KILL);
+  bool flagArm  = linkOk && (p.flags & FLAG_ARMED);
+  if (flagKill) killLatch = true;
+  else if (linkOk && !flagArm) killLatch = false;
+  bool txKill = killLatch;
+  bool txArm  = flagArm && !txKill;
+  if (txKill) {
+    if (testMode) testStop();
+    if (calMode) calStopMotors();
+    if (fcArmed()) Serial.println("FC: TX KILL");
+    fcForceDisarm();
+  }
+#if !NO_ARM_CHECKS
+  else if (!testMode && linkOk && !txArm && fcArmed()) {
+    Serial.println("FC: TX ARM switch off");
+    fcForceDisarm();
+  }
+#endif
+  static int servoDeg = -1;
+  if (linkOk) {
+    int want = (p.flags & FLAG_SERVO) ? 180 : 0;
+    if (want != servoDeg) { servoDeg = want; servoWriteUs(want ? SERVO_US_180 : SERVO_US_0); Serial.printf("Servo -> %d deg\n", want); }
+  }
+
+  if (imuTest) {
+    fcForceDisarm();
+    imuTick(newSample, now);
+  } else if (testMode) {
+    testTick();
+  } else if (calMode) {
+    calTick();
+  } else if (!imuOk) {
+    fcForceDisarm();
+  } else if (newSample) {
+    fcUpdate(rollDeg, pitchDeg, gyroDps, rc, linkOk, valid, txArm, now);
+  }
+
+  static uint32_t lastPrint = 0;
+  if (!imuTest && now - lastPrint >= (fastPrint ? 200UL : 1000UL)) {
+    lastPrint = now;
+    Serial.printf("mt=%d test=%d link=%d valid=%d fl=%02X any=%lu good=%lu bad=%lu armed=%d why=%s imu=%d roll=%.1f pitch=%.1f RC=%u,%u,%u,%u thr=%.2f M=%u,%u,%u,%u\n",
+      mpuTest, testMode, linkOk, valid, (unsigned)(linkOk ? p.flags : 0), (unsigned long)anyCount, (unsigned long)goodCount, (unsigned long)badCount,
+      fcArmed(), imuOk ? fcWhy() : "imu-fail", imuOk, rollDeg, pitchDeg, rc[0], rc[1], rc[2], rc[3],
+      fcThr(), fcMotorUs(0), fcMotorUs(1), fcMotorUs(2), fcMotorUs(3));
+  }
+}
